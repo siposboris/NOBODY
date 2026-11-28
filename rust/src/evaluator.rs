@@ -756,6 +756,16 @@ impl Evaluator {
                     let value = self.eval(arg, depth + 1)?;
                     values.push(value);
                 }
+                let mut initial = None;
+                if *name == "sum"
+                    && values.len() == 2
+                    && matches!(values[0], RuntimeValue::List(_) | RuntimeValue::Range(..))
+                {
+                    initial = values.pop();
+                    if initial.as_ref().and_then(as_float).is_none() {
+                        return Err(unsupported("sum requires a numeric start value"));
+                    }
+                }
                 if *name != "abs" && values.len() == 1 {
                     match &values[0] {
                         RuntimeValue::List(items) => values = items.as_ref().clone(),
@@ -773,7 +783,7 @@ impl Evaluator {
                             let (start, stop, step) = (*start, *stop, *step);
                             let count = range_len(start, stop, step);
                             if count == 0 && *name == "sum" {
-                                return Ok(RuntimeValue::Int(0));
+                                return Ok(initial.unwrap_or(RuntimeValue::Int(0)));
                             }
                             if count == 0 {
                                 return Err(error(
@@ -791,15 +801,29 @@ impl Evaluator {
                                 return Ok(RuntimeValue::Int(start.max(last)));
                             }
                             // Bound summation work, retaining checked integer addition.
-                            let mut total = 0_i128;
+                            let mut total = initial.unwrap_or(RuntimeValue::Int(0));
                             let mut current = start;
                             loop {
                                 self.tick(depth)?;
-                                total = total.checked_add(current).ok_or_else(|| {
-                                    error(4003, "Integer sum overflow", "Use smaller integers.")
-                                })?;
+                                total = match total {
+                                    RuntimeValue::Int(n) => {
+                                        RuntimeValue::Int(n.checked_add(current).ok_or_else(
+                                            || {
+                                                error(
+                                                    4003,
+                                                    "Integer sum overflow",
+                                                    "Use smaller integers.",
+                                                )
+                                            },
+                                        )?)
+                                    }
+                                    RuntimeValue::Float(bits) => {
+                                        float_value(f64::from_bits(bits) + current as f64)?
+                                    }
+                                    _ => unreachable!("validated numeric start"),
+                                };
                                 if current == last {
-                                    return Ok(RuntimeValue::Int(total));
+                                    return Ok(total);
                                 }
                                 current = current.checked_add(step).ok_or_else(|| {
                                     error(
@@ -820,7 +844,7 @@ impl Evaluator {
                 }
                 if values.is_empty() {
                     if *name == "sum" {
-                        return Ok(RuntimeValue::Int(0));
+                        return Ok(initial.unwrap_or(RuntimeValue::Int(0)));
                     }
                     return Err(error(
                         4007,
@@ -844,7 +868,10 @@ impl Evaluator {
                     };
                 }
                 let mut iter = values.into_iter();
-                let mut result = iter.next().expect("nonempty arguments");
+                let mut result = match initial {
+                    Some(value) => value,
+                    None => iter.next().expect("nonempty arguments"),
+                };
                 for value in iter {
                     result = match *name {
                         "sum" => match (&result, &value) {
@@ -1933,5 +1960,25 @@ mod legacy_escape_compatibility_tests {
     #[test]
     fn named_unicode_escape_is_explicitly_unsupported() {
         assert!(literal_text(r#""\N{LATIN CAPITAL LETTER A}""#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sum_start_tests {
+    use super::*;
+
+    #[test]
+    fn sum_accepts_numeric_start_for_lists_and_ranges() {
+        let source = "print(sum([1, 2], 10), sum(range(4), 0.5), sum([], 7))";
+        assert_eq!(evaluate_source(source, "ai").unwrap(), "13 6.5 7\n");
+    }
+
+    #[test]
+    fn empty_range_returns_start_and_invalid_start_is_rejected() {
+        assert_eq!(
+            evaluate_source("print(sum(range(0), 9))", "ai").unwrap(),
+            "9\n"
+        );
+        assert!(evaluate_source("sum([1], \"x\")", "ai").is_err());
     }
 }
