@@ -228,10 +228,10 @@ pub(crate) fn literal_text(raw: &str) -> Result<String, Diagnostic> {
                 }
                 result.push(char::from_u32(value).expect("three octal digits fit in Unicode"));
             }
+            'N' => return Err(unsupported("Named Unicode escapes are not supported")),
             _ => {
-                return Err(unsupported(format!(
-                    "Unsupported string escape: {escape:?}"
-                )))
+                result.push('\\');
+                result.push(escape);
             }
         }
         if result.len() > MAX_OUTPUT {
@@ -1918,5 +1918,20 @@ mod ordered_aggregate_tests {
     fn extrema_reject_incomparable_values() {
         assert!(evaluate_source("min([1, \"a\"])", "ai").is_err());
         assert!(evaluate_source("max(\"\")", "ai").is_err());
+    }
+}
+
+#[cfg(test)]
+mod legacy_escape_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_escapes_preserve_the_backslash() {
+        assert_eq!(literal_text(r#""\q\z""#).unwrap(), r"\q\z");
+    }
+
+    #[test]
+    fn named_unicode_escape_is_explicitly_unsupported() {
+        assert!(literal_text(r#""\N{LATIN CAPITAL LETTER A}""#).is_err());
     }
 }
