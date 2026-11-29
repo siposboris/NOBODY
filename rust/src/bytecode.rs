@@ -1060,14 +1060,18 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let left = stack
                     .pop()
                     .ok_or_else(|| unsupported("VM stack underflow"))?;
-                let (Value::Int(left), Value::Int(right)) = (left, right) else {
-                    return Err(unsupported("Ordered comparisons require integer values"));
+                let order = match (left, right) {
+                    (Value::Int(a), Value::Int(b)) => a.cmp(&b),
+                    (Value::Text(a), Value::Text(b)) => a.cmp(&b),
+                    _ => {
+                        return Err(unsupported("Ordered comparisons require matching int or str"))
+                    }
                 };
                 let value = match instruction {
-                    Instruction::Lt => left < right,
-                    Instruction::Le => left <= right,
-                    Instruction::Gt => left > right,
-                    _ => left >= right,
+                    Instruction::Lt => order.is_lt(),
+                    Instruction::Le => !order.is_gt(),
+                    Instruction::Gt => order.is_gt(),
+                    _ => !order.is_lt(),
                 };
                 stack.push(Value::Bool(value));
             }
@@ -1720,5 +1724,30 @@ print(factorial(5))";
             code: vec![Instruction::Print(1), Instruction::Halt],
         };
         assert!(verify(&program).is_err());
+    }
+}
+
+#[cfg(test)]
+mod text_order_tests {
+    use super::*;
+
+    #[test]
+    fn text_order_matches_evaluator_and_serialized_bytecode() {
+        let source = "print(\"a\" < \"b\", \"z\" >= \"z\", \"ž\" > \"a\")";
+        let program = compile_source(source, "ai").unwrap();
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "true true true\n");
+        assert_eq!(execute(&program).unwrap(), expected);
+        let encoded = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&encoded).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn mixed_text_and_integer_order_is_rejected() {
+        assert_eq!(
+            execute_source("print(1 < \"a\")", "ai").unwrap_err().code,
+            4004
+        );
     }
 }
