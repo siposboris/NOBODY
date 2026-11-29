@@ -17,6 +17,7 @@ const MAX_EXPR_DEPTH: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
     Push(i128),
+    PushFloat(u64),
     PushBool(bool),
     PushText(String),
     PushNull,
@@ -28,6 +29,7 @@ pub enum Instruction {
     Mul,
     FloorDiv,
     Mod,
+    Div,
     Neg,
     Not,
     TextLen,
@@ -244,9 +246,14 @@ impl Compiler {
         match expression {
             IrExpr::Number(text) => {
                 if !text.bytes().all(|ch| ch.is_ascii_digit() || ch == b'_') {
-                    return Err(unsupported(
-                        "Bytecode currently supports integer literals only",
-                    ));
+                    let value = text
+                        .replace('_', "")
+                        .parse::<f64>()
+                        .map_err(|_| unsupported("Invalid floating-point literal"))?;
+                    if !value.is_finite() {
+                        return Err(diagnostic(4003, "Non-finite floating-point literal"));
+                    }
+                    return self.emit(Instruction::PushFloat(value.to_bits()));
                 }
                 let value = text
                     .replace('_', "")
@@ -342,6 +349,7 @@ impl Compiler {
                     "+" => Instruction::Add,
                     "-" => Instruction::Sub,
                     "*" => Instruction::Mul,
+                    "/" => Instruction::Div,
                     "//" => Instruction::FloorDiv,
                     "%" => Instruction::Mod,
                     "==" => Instruction::Eq,
@@ -708,6 +716,9 @@ fn verify_unit(
     }
     for (pc, instruction) in code.iter().enumerate() {
         match instruction {
+            Instruction::PushFloat(bits) if !f64::from_bits(*bits).is_finite() => {
+                return Err(unsupported("Non-finite bytecode floating-point constant"));
+            }
             Instruction::Halt if function_id.is_some() || pc != last => {
                 return Err(unsupported(
                     "Halt is only allowed at the end of top-level bytecode",
@@ -772,6 +783,7 @@ fn verify_unit(
         let mut successors = Vec::with_capacity(2);
         match instruction {
             Instruction::Push(_)
+            | Instruction::PushFloat(_)
             | Instruction::PushBool(_)
             | Instruction::PushText(_)
             | Instruction::PushNull => state.depth += 1,
@@ -810,6 +822,7 @@ fn verify_unit(
             | Instruction::Sub
             | Instruction::Mul
             | Instruction::FloorDiv
+            | Instruction::Div
             | Instruction::Mod
             | Instruction::Eq
             | Instruction::Ne
@@ -943,6 +956,7 @@ fn verify_unit(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Int(i128),
+    Float(u64),
     Bool(bool),
     Text(String),
     Null,
@@ -961,11 +975,66 @@ impl Value {
     fn display(&self) -> String {
         match self {
             Value::Int(value) => value.to_string(),
+            Value::Float(bits) => crate::evaluator::RuntimeValue::Float(*bits).display(),
             Value::Bool(value) => value.to_string(),
             Value::Text(value) => value.clone(),
             Value::Null => "null".to_owned(),
         }
     }
+}
+
+fn numeric_value(value: &Value) -> Option<crate::evaluator::RuntimeValue> {
+    use crate::evaluator::RuntimeValue;
+    match value {
+        Value::Int(n) => Some(RuntimeValue::Int(*n)),
+        Value::Float(bits) => Some(RuntimeValue::Float(*bits)),
+        _ => None,
+    }
+}
+
+fn numeric_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    crate::evaluator::numeric_cmp(&numeric_value(a)?, &numeric_value(b)?)
+}
+
+fn as_float(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(n) => Some(*n as f64),
+        Value::Float(bits) => Some(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+fn finite_float(value: f64) -> Result<Value, Diagnostic> {
+    if !value.is_finite() {
+        return Err(diagnostic(4003, "Non-finite floating-point result"));
+    }
+    Ok(Value::Float(value.to_bits()))
+}
+
+fn float_binary(a: &Value, b: &Value, op: &Instruction) -> Result<Value, Diagnostic> {
+    let (Some(a), Some(b)) = (as_float(a), as_float(b)) else {
+        return Err(unsupported("Numeric operation requires numbers"));
+    };
+    if b == 0.0 && matches!(op, Instruction::Div | Instruction::FloorDiv | Instruction::Mod) {
+        return Err(diagnostic(4002, "Division by zero at runtime"));
+    }
+    let value = match op {
+        Instruction::Add => a + b,
+        Instruction::Sub => a - b,
+        Instruction::Mul => a * b,
+        Instruction::Div => a / b,
+        Instruction::FloorDiv => (a / b).floor(),
+        Instruction::Mod => {
+            let r = a % b;
+            if r != 0.0 && r.is_sign_negative() != b.is_sign_negative() {
+                r + b
+            } else {
+                r
+            }
+        }
+        _ => return Err(unsupported("Invalid floating-point instruction")),
+    };
+    finite_float(value)
 }
 
 struct CallFrame {
@@ -999,6 +1068,7 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
         let instruction = &code[pc];
         match instruction {
             Instruction::Push(value) => stack.push(Value::Int(*value)),
+            Instruction::PushFloat(bits) => stack.push(Value::Float(*bits)),
             Instruction::PushBool(value) => stack.push(Value::Bool(*value)),
             Instruction::PushText(value) => stack.push(Value::Text(value.clone())),
             Instruction::PushNull => stack.push(Value::Null),
@@ -1051,37 +1121,41 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                         .ok_or_else(|| diagnostic(4003, "Bytecode arithmetic overflow"))?;
                         stack.push(Value::Int(result));
                     }
-                    _ => {
-                        return Err(unsupported(
-                            "Arithmetic accepts integers, text concatenation or text repetition",
-                        ))
-                    }
+                    (a, b, op) => stack.push(float_binary(&a, &b, op)?),
                 }
             }
-            Instruction::FloorDiv | Instruction::Mod => {
-                let (Some(Value::Int(b)), Some(Value::Int(a))) = (stack.pop(), stack.pop()) else {
-                    return Err(unsupported("Floor division and modulo require integers"));
-                };
-                if b == 0 {
-                    return Err(diagnostic(4002, "Division by zero at runtime"));
-                }
-                let (q, r) = crate::evaluator::floor_div_rem(a, b)
-                    .ok_or_else(|| diagnostic(4003, "Bytecode division overflow"))?;
-                stack.push(Value::Int(
-                    if matches!(instruction, Instruction::FloorDiv) {
-                        q
+            Instruction::FloorDiv | Instruction::Mod | Instruction::Div => {
+                let b = stack.pop().ok_or_else(|| unsupported("VM stack underflow"))?;
+                let a = stack.pop().ok_or_else(|| unsupported("VM stack underflow"))?;
+                if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
+                    if !matches!(instruction, Instruction::Div) {
+                        if *b == 0 {
+                            return Err(diagnostic(4002, "Division by zero at runtime"));
+                        }
+                        let (q, r) = crate::evaluator::floor_div_rem(*a, *b)
+                            .ok_or_else(|| diagnostic(4003, "Bytecode division overflow"))?;
+                        let value = if matches!(instruction, Instruction::FloorDiv) {
+                            q
+                        } else {
+                            r
+                        };
+                        stack.push(Value::Int(value));
                     } else {
-                        r
-                    },
-                ));
+                        stack.push(float_binary(&Value::Int(*a), &Value::Int(*b), instruction)?);
+                    }
+                } else {
+                    stack.push(float_binary(&a, &b, instruction)?);
+                }
             }
             Instruction::Neg => {
-                let Some(Value::Int(value)) = stack.pop() else {
-                    return Err(unsupported("Unary minus requires an integer"));
+                let value = match stack.pop() {
+                    Some(Value::Int(n)) => Value::Int(n.checked_neg().ok_or_else(|| {
+                        diagnostic(4003, "Bytecode unary negation overflow")
+                    })?),
+                    Some(Value::Float(bits)) => finite_float(-f64::from_bits(bits))?,
+                    _ => return Err(unsupported("Unary minus requires a number")),
                 };
-                stack.push(Value::Int(value.checked_neg().ok_or_else(|| {
-                    diagnostic(4003, "Bytecode unary negation overflow")
-                })?));
+                stack.push(value);
             }
             Instruction::TextLen => {
                 let Some(Value::Text(value)) = stack.pop() else {
@@ -1102,7 +1176,8 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let left = stack
                     .pop()
                     .ok_or_else(|| unsupported("VM stack underflow"))?;
-                let equal = left == right;
+                let equal = numeric_order(&left, &right)
+                    .map_or_else(|| left == right, |order| order.is_eq());
                 stack.push(Value::Bool(if matches!(instruction, Instruction::Eq) {
                     equal
                 } else {
@@ -1116,14 +1191,10 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let left = stack
                     .pop()
                     .ok_or_else(|| unsupported("VM stack underflow"))?;
-                let order = match (left, right) {
-                    (Value::Int(a), Value::Int(b)) => a.cmp(&b),
-                    (Value::Text(a), Value::Text(b)) => a.cmp(&b),
-                    _ => {
-                        return Err(unsupported(
-                            "Ordered comparisons require matching int or str",
-                        ))
-                    }
+                let order = match (&left, &right) {
+                    (Value::Text(a), Value::Text(b)) => a.cmp(b),
+                    _ => numeric_order(&left, &right)
+                        .ok_or_else(|| unsupported("Values cannot be ordered"))?,
                 };
                 let value = match instruction {
                     Instruction::Lt => order.is_lt(),
@@ -1907,5 +1978,46 @@ mod integer_division_tests {
             };
             assert!(verify(&program).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod floating_point_tests {
+    use super::*;
+
+    #[test]
+    fn float_arithmetic_and_wire_roundtrip() {
+        let source = "print(1.5 + 2, 5 / 2, -2.0 * 3, 5.5 // 2, -5.5 % 2)";
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "3.5 2.5 -6.0 2.0 0.5\n");
+        let program = compile_source(source, "ai").unwrap();
+        assert_eq!(execute(&program).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        assert_eq!(u16::from_le_bytes([wire[8], wire[9]]), 5);
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn mixed_numeric_comparisons_are_exact() {
+        let source = "print(1 == 1.0, 9007199254740993 > 9007199254740992.0)";
+        assert_eq!(execute_source(source, "ai").unwrap(), "true true\n");
+    }
+
+    #[test]
+    fn float_errors_are_numbered() {
+        assert_eq!(execute_source("1 / 0.0", "ai").unwrap_err().code, 4002);
+        assert_eq!(execute_source("1e308 * 1e308", "ai").unwrap_err().code, 4003);
+    }
+
+    #[test]
+    fn verifier_rejects_nonfinite_constants() {
+        let program = Bytecode {
+            version: BYTECODE_VERSION,
+            slots: 0,
+            functions: Vec::new(),
+            code: vec![Instruction::PushFloat(f64::NAN.to_bits()), Instruction::Halt],
+        };
+        assert!(verify(&program).is_err());
     }
 }

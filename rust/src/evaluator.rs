@@ -21,7 +21,7 @@ pub enum RuntimeValue {
     Null,
 }
 impl RuntimeValue {
-    fn display(&self) -> String {
+    pub(crate) fn display(&self) -> String {
         match self {
             Self::List(items) => format!(
                 "[{}]",
@@ -113,7 +113,7 @@ fn as_float(value: &RuntimeValue) -> Option<f64> {
 }
 
 // Compare mixed numbers without rounding the integer to f64.
-fn numeric_cmp(left: &RuntimeValue, right: &RuntimeValue) -> Option<std::cmp::Ordering> {
+pub(crate) fn numeric_cmp(left: &RuntimeValue, right: &RuntimeValue) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     fn int_float(n: i128, f: f64) -> Ordering {
         if f >= 2.0_f64.powi(127) {
