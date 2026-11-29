@@ -1059,8 +1059,7 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 }
             }
             Instruction::FloorDiv | Instruction::Mod => {
-                let (Some(Value::Int(b)), Some(Value::Int(a))) = (stack.pop(), stack.pop())
-                else {
+                let (Some(Value::Int(b)), Some(Value::Int(a))) = (stack.pop(), stack.pop()) else {
                     return Err(unsupported("Floor division and modulo require integers"));
                 };
                 if b == 0 {
@@ -1068,11 +1067,13 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 }
                 let (q, r) = crate::evaluator::floor_div_rem(a, b)
                     .ok_or_else(|| diagnostic(4003, "Bytecode division overflow"))?;
-                stack.push(Value::Int(if matches!(instruction, Instruction::FloorDiv) {
-                    q
-                } else {
-                    r
-                }));
+                stack.push(Value::Int(
+                    if matches!(instruction, Instruction::FloorDiv) {
+                        q
+                    } else {
+                        r
+                    },
+                ));
             }
             Instruction::Neg => {
                 let Some(Value::Int(value)) = stack.pop() else {

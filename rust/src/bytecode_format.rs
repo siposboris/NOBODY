@@ -196,8 +196,7 @@ pub fn encode(program: &Bytecode) -> Result<Vec<u8>, Diagnostic> {
         code.iter()
             .any(|op| matches!(op, Instruction::FloorDiv | Instruction::Mod))
     };
-    let version = if uses_div(&program.code)
-        || program.functions.iter().any(|f| uses_div(&f.code))
+    let version = if uses_div(&program.code) || program.functions.iter().any(|f| uses_div(&f.code))
     {
         DIV_WIRE_VERSION
     } else if text_program {
