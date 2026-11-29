@@ -245,7 +245,7 @@ pub(crate) fn literal_text(raw: &str) -> Result<String, Diagnostic> {
 }
 // Floor division/remainder agree with the sign convention used in the
 // Python reference, rather than Rust's truncation-toward-zero semantics.
-fn floor_div_rem(a: i128, b: i128) -> Option<(i128, i128)> {
+pub(crate) fn floor_div_rem(a: i128, b: i128) -> Option<(i128, i128)> {
     let quotient = a.checked_div(b)?;
     let remainder = a.checked_rem(b)?;
     if remainder != 0 && ((remainder < 0) != (b < 0)) {

@@ -26,6 +26,8 @@ pub enum Instruction {
     Add,
     Sub,
     Mul,
+    FloorDiv,
+    Mod,
     Neg,
     Not,
     TextLen,
@@ -340,6 +342,8 @@ impl Compiler {
                     "+" => Instruction::Add,
                     "-" => Instruction::Sub,
                     "*" => Instruction::Mul,
+                    "//" => Instruction::FloorDiv,
+                    "%" => Instruction::Mod,
                     "==" => Instruction::Eq,
                     "!=" => Instruction::Ne,
                     "<" => Instruction::Lt,
@@ -805,6 +809,8 @@ fn verify_unit(
             Instruction::Add
             | Instruction::Sub
             | Instruction::Mul
+            | Instruction::FloorDiv
+            | Instruction::Mod
             | Instruction::Eq
             | Instruction::Ne
             | Instruction::Lt
@@ -1051,6 +1057,22 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                         ))
                     }
                 }
+            }
+            Instruction::FloorDiv | Instruction::Mod => {
+                let (Some(Value::Int(b)), Some(Value::Int(a))) = (stack.pop(), stack.pop())
+                else {
+                    return Err(unsupported("Floor division and modulo require integers"));
+                };
+                if b == 0 {
+                    return Err(diagnostic(4002, "Division by zero at runtime"));
+                }
+                let (q, r) = crate::evaluator::floor_div_rem(a, b)
+                    .ok_or_else(|| diagnostic(4003, "Bytecode division overflow"))?;
+                stack.push(Value::Int(if matches!(instruction, Instruction::FloorDiv) {
+                    q
+                } else {
+                    r
+                }));
             }
             Instruction::Neg => {
                 let Some(Value::Int(value)) = stack.pop() else {
@@ -1832,7 +1854,8 @@ mod short_circuit_tests {
 
     #[test]
     fn short_circuit_skips_side_effects_and_errors() {
-        let source = "fn noisy() { print(99) return true }\nprint(false and noisy(), true or noisy())";
+        let source =
+            "fn noisy() { print(99) return true }\nprint(false and noisy(), true or noisy())";
         assert_eq!(execute_source(source, "ai").unwrap(), "false true\n");
         assert_eq!(
             execute_source("print(false and 1, true or 1)", "ai").unwrap(),
@@ -1844,6 +1867,44 @@ mod short_circuit_tests {
     fn evaluated_operands_must_be_boolean() {
         for source in ["true and 1", "false or 1", "1 and true", "1 or false"] {
             assert_eq!(execute_source(source, "ai").unwrap_err().code, 4004);
+        }
+    }
+}
+
+#[cfg(test)]
+mod integer_division_tests {
+    use super::*;
+
+    #[test]
+    fn signed_division_roundtrips_with_text() {
+        let source = "print(\"q\", -7 // 3, 7 // -3, -7 % 3, 7 % -3)";
+        let compiled = compile_source(source, "ai").unwrap();
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "q -3 -3 2 -2\n");
+        assert_eq!(execute(&compiled).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&compiled).unwrap();
+        assert_eq!(u16::from_le_bytes([wire[8], wire[9]]), 4);
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn division_by_zero_is_numbered() {
+        for source in ["7 // 0", "7 % 0"] {
+            assert_eq!(execute_source(source, "ai").unwrap_err().code, 4002);
+        }
+    }
+
+    #[test]
+    fn division_opcodes_require_two_stack_operands() {
+        for op in [Instruction::FloorDiv, Instruction::Mod] {
+            let program = Bytecode {
+                version: BYTECODE_VERSION,
+                slots: 0,
+                functions: Vec::new(),
+                code: vec![Instruction::Push(1), op, Instruction::Halt],
+            };
+            assert!(verify(&program).is_err());
         }
     }
 }

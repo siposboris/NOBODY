@@ -14,6 +14,7 @@ use crate::Diagnostic;
 const MAGIC: &[u8; 8] = b"NOBBC001";
 const WIRE_VERSION: u16 = 2;
 const TEXT_WIRE_VERSION: u16 = 3;
+const DIV_WIRE_VERSION: u16 = 4;
 const LEGACY_WIRE_VERSION: u16 = 1;
 const MAX_UNITS: usize = 1024;
 const MAX_OPCODES: usize = 10_000;
@@ -90,6 +91,8 @@ fn write_instruction(out: &mut Vec<u8>, op: &Instruction) -> Result<(), Diagnost
         Add => out.push(6),
         Sub => out.push(7),
         Mul => out.push(8),
+        FloorDiv => out.push(28),
+        Mod => out.push(29),
         Neg => out.push(9),
         Not => out.push(10),
         TextLen => out.push(27),
@@ -189,7 +192,15 @@ pub fn encode(program: &Bytecode) -> Result<Vec<u8>, Diagnostic> {
                 || function.return_type == Some(ValueType::Str)
                 || function.parameter_types.contains(&Some(ValueType::Str))
         });
-    let version = if text_program {
+    let uses_div = |code: &[Instruction]| {
+        code.iter()
+            .any(|op| matches!(op, Instruction::FloorDiv | Instruction::Mod))
+    };
+    let version = if uses_div(&program.code)
+        || program.functions.iter().any(|f| uses_div(&f.code))
+    {
+        DIV_WIRE_VERSION
+    } else if text_program {
         TEXT_WIRE_VERSION
     } else {
         WIRE_VERSION
@@ -257,7 +268,7 @@ impl<'a> Reader<'a> {
             0 => Ok(None),
             1 => Ok(Some(ValueType::Int)),
             2 => Ok(Some(ValueType::Bool)),
-            3 if self.version == TEXT_WIRE_VERSION => Ok(Some(ValueType::Str)),
+            3 if self.version >= TEXT_WIRE_VERSION => Ok(Some(ValueType::Str)),
             _ => Err(invalid("Invalid bytecode v2 function type tag")),
         }
     }
@@ -321,8 +332,10 @@ impl<'a> Reader<'a> {
             }),
             24 => Ok(Return),
             25 => Ok(Halt),
-            27 if self.version == TEXT_WIRE_VERSION => Ok(TextLen),
-            26 if self.version == TEXT_WIRE_VERSION => {
+            27 if self.version >= TEXT_WIRE_VERSION => Ok(TextLen),
+            28 if self.version == DIV_WIRE_VERSION => Ok(FloorDiv),
+            29 if self.version == DIV_WIRE_VERSION => Ok(Mod),
+            26 if self.version >= TEXT_WIRE_VERSION => {
                 let size = self.u32()?;
                 if size > 1_048_576 {
                     return Err(too_large());
@@ -373,7 +386,10 @@ pub fn decode(bytes: &[u8]) -> Result<Bytecode, Diagnostic> {
         return Err(invalid("Unknown Nobody bytecode file magic"));
     }
     let version = reader.u16()?;
-    if version != WIRE_VERSION && version != LEGACY_WIRE_VERSION && version != TEXT_WIRE_VERSION {
+    if !matches!(
+        version,
+        LEGACY_WIRE_VERSION | WIRE_VERSION | TEXT_WIRE_VERSION | DIV_WIRE_VERSION
+    ) {
         return Err(invalid("Unsupported Nobody bytecode file version"));
     }
     reader.version = version;
