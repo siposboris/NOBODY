@@ -68,6 +68,7 @@ pub enum Instruction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Int,
+    Float,
     Bool,
     Str,
 }
@@ -76,10 +77,11 @@ impl ValueType {
     fn from_annotation(value: &str) -> Result<Self, Diagnostic> {
         match value {
             "int" => Ok(Self::Int),
+            "float" => Ok(Self::Float),
             "bool" => Ok(Self::Bool),
             "str" => Ok(Self::Str),
             _ => Err(unsupported(format!(
-                "Bytecode functions currently support int/bool/str annotations, not {value:?}"
+                "Bytecode functions currently support int/float/bool/str annotations, not {value:?}"
             ))),
         }
     }
@@ -967,6 +969,7 @@ impl Value {
         matches!(
             (self, expected),
             (Self::Int(_), ValueType::Int)
+                | (Self::Float(_), ValueType::Float)
                 | (Self::Bool(_), ValueType::Bool)
                 | (Self::Text(_), ValueType::Str)
         )
@@ -1015,7 +1018,12 @@ fn float_binary(a: &Value, b: &Value, op: &Instruction) -> Result<Value, Diagnos
     let (Some(a), Some(b)) = (as_float(a), as_float(b)) else {
         return Err(unsupported("Numeric operation requires numbers"));
     };
-    if b == 0.0 && matches!(op, Instruction::Div | Instruction::FloorDiv | Instruction::Mod) {
+    if b == 0.0
+        && matches!(
+            op,
+            Instruction::Div | Instruction::FloorDiv | Instruction::Mod
+        )
+    {
         return Err(diagnostic(4002, "Division by zero at runtime"));
     }
     let value = match op {
@@ -1125,8 +1133,12 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 }
             }
             Instruction::FloorDiv | Instruction::Mod | Instruction::Div => {
-                let b = stack.pop().ok_or_else(|| unsupported("VM stack underflow"))?;
-                let a = stack.pop().ok_or_else(|| unsupported("VM stack underflow"))?;
+                let b = stack
+                    .pop()
+                    .ok_or_else(|| unsupported("VM stack underflow"))?;
+                let a = stack
+                    .pop()
+                    .ok_or_else(|| unsupported("VM stack underflow"))?;
                 if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
                     if !matches!(instruction, Instruction::Div) {
                         if *b == 0 {
@@ -1149,9 +1161,10 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
             }
             Instruction::Neg => {
                 let value = match stack.pop() {
-                    Some(Value::Int(n)) => Value::Int(n.checked_neg().ok_or_else(|| {
-                        diagnostic(4003, "Bytecode unary negation overflow")
-                    })?),
+                    Some(Value::Int(n)) => Value::Int(
+                        n.checked_neg()
+                            .ok_or_else(|| diagnostic(4003, "Bytecode unary negation overflow"))?,
+                    ),
                     Some(Value::Float(bits)) => finite_float(-f64::from_bits(bits))?,
                     _ => return Err(unsupported("Unary minus requires a number")),
                 };
@@ -1489,7 +1502,7 @@ mod tests {
             assert_eq!(crate::evaluate_source(source, "ai").unwrap_err().code, 4004);
         }
         assert_eq!(
-            compile_source("fn f(n: float): int { return 1 }", "ai")
+            execute_source("fn f(n: float): int { return 1 }\nprint(f(2))", "ai")
                 .unwrap_err()
                 .code,
             4004
@@ -2007,7 +2020,10 @@ mod floating_point_tests {
     #[test]
     fn float_errors_are_numbered() {
         assert_eq!(execute_source("1 / 0.0", "ai").unwrap_err().code, 4002);
-        assert_eq!(execute_source("1e308 * 1e308", "ai").unwrap_err().code, 4003);
+        assert_eq!(
+            execute_source("1e308 * 1e308", "ai").unwrap_err().code,
+            4003
+        );
     }
 
     #[test]
@@ -2016,8 +2032,47 @@ mod floating_point_tests {
             version: BYTECODE_VERSION,
             slots: 0,
             functions: Vec::new(),
-            code: vec![Instruction::PushFloat(f64::NAN.to_bits()), Instruction::Halt],
+            code: vec![
+                Instruction::PushFloat(f64::NAN.to_bits()),
+                Instruction::Halt,
+            ],
         };
         assert!(verify(&program).is_err());
+    }
+}
+
+#[cfg(test)]
+mod typed_float_tests {
+    use super::*;
+
+    #[test]
+    fn typed_float_function_matches_evaluator_and_roundtrip() {
+        let source = "fn half(x: float): float { return x / 2 }\nprint(half(5.0))";
+        let program = compile_source(source, "ai").unwrap();
+        assert_eq!(program.functions[0].return_type, Some(ValueType::Float));
+        assert_eq!(
+            program.functions[0].parameter_types,
+            vec![Some(ValueType::Float)]
+        );
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "2.5\n");
+        assert_eq!(execute(&program).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn float_signature_alone_requires_v5() {
+        let program = compile_source("fn identity(x: float): float { return x }", "ai").unwrap();
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        assert_eq!(u16::from_le_bytes([wire[8], wire[9]]), 5);
+        assert_eq!(crate::bytecode_format::decode(&wire).unwrap(), program);
+    }
+
+    #[test]
+    fn wrong_float_return_type_is_rejected() {
+        let source = "fn f(x: float): float { return 1 }\nprint(f(2.0))";
+        assert_eq!(execute_source(source, "ai").unwrap_err().code, 4004);
     }
 }

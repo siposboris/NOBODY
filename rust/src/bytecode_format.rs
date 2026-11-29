@@ -163,6 +163,7 @@ fn write_type(out: &mut Vec<u8>, kind: Option<ValueType>) {
         Some(ValueType::Int) => 1,
         Some(ValueType::Bool) => 2,
         Some(ValueType::Str) => 3,
+        Some(ValueType::Float) => 4,
     });
 }
 
@@ -206,8 +207,13 @@ pub fn encode(program: &Bytecode) -> Result<Vec<u8>, Diagnostic> {
         code.iter()
             .any(|op| matches!(op, Instruction::PushFloat(_) | Instruction::Div))
     };
-    let version = if uses_float(&program.code) || program.functions.iter().any(|f| uses_float(&f.code))
-    {
+    let float_program = uses_float(&program.code)
+        || program.functions.iter().any(|f| {
+            uses_float(&f.code)
+                || f.return_type == Some(ValueType::Float)
+                || f.parameter_types.contains(&Some(ValueType::Float))
+        });
+    let version = if float_program {
         FLOAT_WIRE_VERSION
     } else if uses_div(&program.code) || program.functions.iter().any(|f| uses_div(&f.code)) {
         DIV_WIRE_VERSION
@@ -280,6 +286,7 @@ impl<'a> Reader<'a> {
             1 => Ok(Some(ValueType::Int)),
             2 => Ok(Some(ValueType::Bool)),
             3 if self.version >= TEXT_WIRE_VERSION => Ok(Some(ValueType::Str)),
+            4 if self.version >= FLOAT_WIRE_VERSION => Ok(Some(ValueType::Float)),
             _ => Err(invalid("Invalid bytecode v2 function type tag")),
         }
     }
@@ -405,7 +412,11 @@ pub fn decode(bytes: &[u8]) -> Result<Bytecode, Diagnostic> {
     let version = reader.u16()?;
     if !matches!(
         version,
-        LEGACY_WIRE_VERSION | WIRE_VERSION | TEXT_WIRE_VERSION | DIV_WIRE_VERSION | FLOAT_WIRE_VERSION
+        LEGACY_WIRE_VERSION
+            | WIRE_VERSION
+            | TEXT_WIRE_VERSION
+            | DIV_WIRE_VERSION
+            | FLOAT_WIRE_VERSION
     ) {
         return Err(invalid("Unsupported Nobody bytecode file version"));
     }
