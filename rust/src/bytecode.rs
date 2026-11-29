@@ -1003,6 +1003,20 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                         }
                         stack.push(Value::Text(a + &b));
                     }
+                    (Value::Text(text), Value::Int(count), Instruction::Mul)
+                    | (Value::Int(count), Value::Text(text), Instruction::Mul) => {
+                        if count <= 0 || text.is_empty() {
+                            stack.push(Value::Text(String::new()));
+                        } else {
+                            let count = usize::try_from(count)
+                                .ok()
+                                .filter(|n| text.len().saturating_mul(*n) <= MAX_OUTPUT)
+                                .ok_or_else(|| {
+                                    diagnostic(4005, "Bytecode text repetition exceeds 1 MiB")
+                                })?;
+                            stack.push(Value::Text(text.repeat(count)));
+                        }
+                    }
                     (Value::Int(a), Value::Int(b), op) => {
                         let result = match op {
                             Instruction::Add => a.checked_add(b),
@@ -1014,7 +1028,7 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                     }
                     _ => {
                         return Err(unsupported(
-                            "Arithmetic accepts integers, or two strings for '+'",
+                            "Arithmetic accepts integers, text concatenation or text repetition",
                         ))
                     }
                 }
@@ -1064,7 +1078,9 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                     (Value::Int(a), Value::Int(b)) => a.cmp(&b),
                     (Value::Text(a), Value::Text(b)) => a.cmp(&b),
                     _ => {
-                        return Err(unsupported("Ordered comparisons require matching int or str"))
+                        return Err(unsupported(
+                            "Ordered comparisons require matching int or str",
+                        ))
                     }
                 };
                 let value = match instruction {
@@ -1748,6 +1764,31 @@ mod text_order_tests {
         assert_eq!(
             execute_source("print(1 < \"a\")", "ai").unwrap_err().code,
             4004
+        );
+    }
+}
+
+#[cfg(test)]
+mod text_repeat_tests {
+    use super::*;
+
+    #[test]
+    fn text_repetition_matches_evaluator_and_roundtrip() {
+        let source = "print(\"ž\" * 3, 2 * \"a\", len(\"x\" * -1), len(0 * \"x\"))";
+        let program = compile_source(source, "ai").unwrap();
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "žžž aa 0 0\n");
+        assert_eq!(execute(&program).unwrap(), expected);
+        let encoded = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&encoded).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn oversized_text_repetition_is_rejected() {
+        assert_eq!(
+            execute_source("print(\"x\" * 1048577)", "ai").unwrap_err().code,
+            4005
         );
     }
 }
