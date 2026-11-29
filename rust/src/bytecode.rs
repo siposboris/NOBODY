@@ -316,6 +316,25 @@ impl Compiler {
                     ))),
                 }
             }
+            IrExpr::Binary { op, lhs, rhs } if op == "and" || op == "or" => {
+                self.expression(lhs, depth + 1)?;
+                // JumpIfFalse consumes and validates the left boolean.
+                // Invert it for OR so both operators use the same branch shape.
+                if op == "or" {
+                    self.emit(Instruction::Not)?;
+                }
+                let short_circuit = self.mark();
+                self.emit(Instruction::JumpIfFalse(usize::MAX))?;
+                self.expression(rhs, depth + 1)?;
+                // Validate the evaluated right operand without changing its value.
+                self.emit(Instruction::Not)?;
+                self.emit(Instruction::Not)?;
+                let exit = self.mark();
+                self.emit(Instruction::Jump(usize::MAX))?;
+                self.patch(short_circuit, self.mark())?;
+                self.emit(Instruction::PushBool(op == "or"))?;
+                self.patch(exit, self.mark())
+            }
             IrExpr::Binary { op, lhs, rhs } => {
                 let instruction = match op.as_str() {
                     "+" => Instruction::Add,
@@ -1787,8 +1806,44 @@ mod text_repeat_tests {
     #[test]
     fn oversized_text_repetition_is_rejected() {
         assert_eq!(
-            execute_source("print(\"x\" * 1048577)", "ai").unwrap_err().code,
+            execute_source("print(\"x\" * 1048577)", "ai")
+                .unwrap_err()
+                .code,
             4005
         );
+    }
+}
+
+#[cfg(test)]
+mod short_circuit_tests {
+    use super::*;
+
+    #[test]
+    fn boolean_operators_match_evaluator_and_roundtrip() {
+        let source = "print(true and false, false or true, true or false, false and true)";
+        let program = compile_source(source, "ai").unwrap();
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "false true true false\n");
+        assert_eq!(execute(&program).unwrap(), expected);
+        let encoded = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&encoded).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn short_circuit_skips_side_effects_and_errors() {
+        let source = "fn noisy() { print(99) return true }\nprint(false and noisy(), true or noisy())";
+        assert_eq!(execute_source(source, "ai").unwrap(), "false true\n");
+        assert_eq!(
+            execute_source("print(false and 1, true or 1)", "ai").unwrap(),
+            "false true\n"
+        );
+    }
+
+    #[test]
+    fn evaluated_operands_must_be_boolean() {
+        for source in ["true and 1", "false or 1", "1 and true", "1 or false"] {
+            assert_eq!(execute_source(source, "ai").unwrap_err().code, 4004);
+        }
     }
 }
