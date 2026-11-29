@@ -806,17 +806,15 @@ impl Evaluator {
                             loop {
                                 self.tick(depth)?;
                                 total = match total {
-                                    RuntimeValue::Int(n) => {
-                                        RuntimeValue::Int(n.checked_add(current).ok_or_else(
-                                            || {
-                                                error(
-                                                    4003,
-                                                    "Integer sum overflow",
-                                                    "Use smaller integers.",
-                                                )
-                                            },
-                                        )?)
-                                    }
+                                    RuntimeValue::Int(n) => RuntimeValue::Int(
+                                        n.checked_add(current).ok_or_else(|| {
+                                            error(
+                                                4003,
+                                                "Integer sum overflow",
+                                                "Use smaller integers.",
+                                            )
+                                        })?,
+                                    ),
                                     RuntimeValue::Float(bits) => {
                                         float_value(f64::from_bits(bits) + current as f64)?
                                     }
