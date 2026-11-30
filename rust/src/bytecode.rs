@@ -732,7 +732,9 @@ fn verify_unit(
     for (pc, instruction) in code.iter().enumerate() {
         match instruction {
             Instruction::MakeList(count) if *count > MAX_STACK => {
-                return Err(unsupported("List operand count exceeds bytecode stack limit"));
+                return Err(unsupported(
+                    "List operand count exceeds bytecode stack limit",
+                ));
             }
             Instruction::PushFloat(bits) if !f64::from_bits(*bits).is_finite() => {
                 return Err(unsupported("Non-finite bytecode floating-point constant"));
@@ -1014,7 +1016,10 @@ fn make_list(items: Vec<Value>) -> Result<Value, Diagnostic> {
         depth = depth.max(d + 1);
     }
     if nodes > MAX_INSTRUCTIONS || bytes > MAX_OUTPUT || depth > MAX_EXPR_DEPTH {
-        return Err(diagnostic(4005, "Bytecode list exceeds size or nesting budget"));
+        return Err(diagnostic(
+            4005,
+            "Bytecode list exceeds size or nesting budget",
+        ));
     }
     Ok(Value::List(std::rc::Rc::new(ListValue {
         items,
@@ -1024,8 +1029,46 @@ fn make_list(items: Vec<Value>) -> Result<Value, Diagnostic> {
     })))
 }
 
+fn concat_lists(a: &ListValue, b: &ListValue) -> Result<Value, Diagnostic> {
+    // Check expanded size before cloning text or nested list handles.
+    if a.nodes.saturating_add(b.nodes) > MAX_INSTRUCTIONS + 1
+        || a.bytes.saturating_add(b.bytes) > MAX_OUTPUT + 2
+    {
+        return Err(diagnostic(
+            4005,
+            "Bytecode list concatenation exceeds budget",
+        ));
+    }
+    let mut items = Vec::with_capacity(a.items.len() + b.items.len());
+    items.extend(a.items.iter().cloned());
+    items.extend(b.items.iter().cloned());
+    make_list(items)
+}
+
+fn repeat_list(list: &ListValue, count: i128) -> Result<Value, Diagnostic> {
+    if count <= 0 || list.items.is_empty() {
+        return make_list(Vec::new());
+    }
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|n| {
+            (list.nodes - 1).saturating_mul(*n) < MAX_INSTRUCTIONS
+                && (list.bytes - 2).saturating_mul(*n) <= MAX_OUTPUT - 2
+        })
+        .ok_or_else(|| diagnostic(4005, "Bytecode list repetition exceeds budget"))?;
+    let mut items = Vec::with_capacity(list.items.len() * count);
+    for _ in 0..count {
+        items.extend(list.items.iter().cloned());
+    }
+    make_list(items)
+}
+
 fn sequence_index(index: i128, len: usize) -> Result<usize, Diagnostic> {
-    let index = if index < 0 { index + len as i128 } else { index };
+    let index = if index < 0 {
+        index + len as i128
+    } else {
+        index
+    };
     usize::try_from(index)
         .ok()
         .filter(|i| *i < len)
@@ -1083,9 +1126,33 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::List(a), Value::List(b)) => {
             std::rc::Rc::ptr_eq(a, b)
                 || (a.items.len() == b.items.len()
-                    && a.items.iter().zip(&b.items).all(|(x, y)| values_equal(x, y)))
+                    && a.items
+                        .iter()
+                        .zip(&b.items)
+                        .all(|(x, y)| values_equal(x, y)))
         }
         _ => a == b,
+    }
+}
+
+fn values_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    if let Some(order) = numeric_order(a, b) {
+        return Some(order);
+    }
+    match (a, b) {
+        (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+        (Value::List(a), Value::List(b)) => {
+            if std::rc::Rc::ptr_eq(a, b) {
+                return Some(std::cmp::Ordering::Equal);
+            }
+            for (x, y) in a.items.iter().zip(&b.items) {
+                if !values_equal(x, y) {
+                    return values_order(x, y);
+                }
+            }
+            Some(a.items.len().cmp(&b.items.len()))
+        }
+        _ => None,
     }
 }
 
@@ -1210,6 +1277,13 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                             stack.push(Value::Text(text.repeat(count)));
                         }
                     }
+                    (Value::List(a), Value::List(b), Instruction::Add) => {
+                        stack.push(concat_lists(&a, &b)?);
+                    }
+                    (Value::List(list), Value::Int(count), Instruction::Mul)
+                    | (Value::Int(count), Value::List(list), Instruction::Mul) => {
+                        stack.push(repeat_list(&list, count)?);
+                    }
                     (Value::Int(a), Value::Int(b), op) => {
                         let result = match op {
                             Instruction::Add => a.checked_add(b),
@@ -1316,11 +1390,8 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let left = stack
                     .pop()
                     .ok_or_else(|| unsupported("VM stack underflow"))?;
-                let order = match (&left, &right) {
-                    (Value::Text(a), Value::Text(b)) => a.cmp(b),
-                    _ => numeric_order(&left, &right)
-                        .ok_or_else(|| unsupported("Values cannot be ordered"))?,
-                };
+                let order = values_order(&left, &right)
+                    .ok_or_else(|| unsupported("Values cannot be ordered"))?;
                 let value = match instruction {
                     Instruction::Lt => order.is_lt(),
                     Instruction::Le => !order.is_gt(),
@@ -1392,7 +1463,10 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let start = stack.len() - *count;
                 for (i, value) in stack[start..].iter().enumerate() {
                     let rendered = value.display();
-                    if output.len().saturating_add(rendered.len()).saturating_add(1)
+                    if output
+                        .len()
+                        .saturating_add(rendered.len())
+                        .saturating_add(1)
                         > MAX_OUTPUT
                     {
                         return Err(diagnostic(4005, "Bytecode output budget exceeded"));
@@ -2238,5 +2312,44 @@ mod list_value_tests {
     fn shared_list_expansion_remains_bounded() {
         let source = "let x = [1]\nlet i = 0\nwhile i < 20 { x = [x, x] i = i + 1 }";
         assert_eq!(execute_source(source, "ai").unwrap_err().code, 4005);
+    }
+}
+
+#[cfg(test)]
+mod list_arithmetic_tests {
+    use super::*;
+
+    #[test]
+    fn concatenation_repetition_and_order_match_evaluator() {
+        let source = "let a = [1, 2]\nprint(a + [3], a * 2, 2 * a, a * -1)";
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "[1, 2, 3] [1, 2, 1, 2] [1, 2, 1, 2] []\n");
+        let program = compile_source(source, "ai").unwrap();
+        assert_eq!(execute(&program).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn nested_list_ordering_and_incomparable_types() {
+        let source = "print([1, 2] < [1, 3], [[1.0]] <= [[1]], [1] < [1, 2])";
+        assert_eq!(execute_source(source, "ai").unwrap(), "true true true\n");
+        assert_eq!(
+            execute_source("[1] < [\"x\"]", "ai").unwrap_err().code,
+            4004
+        );
+    }
+
+    #[test]
+    fn oversized_repetition_fails_before_allocation() {
+        assert_eq!(
+            execute_source("[1] * 1000000000", "ai").unwrap_err().code,
+            4005
+        );
+        assert_eq!(
+            execute_source("print([] * 1000000000)", "ai").unwrap(),
+            "[]\n"
+        );
     }
 }

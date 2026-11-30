@@ -223,8 +223,8 @@ pub fn encode(program: &Bytecode) -> Result<Vec<u8>, Diagnostic> {
         code.iter()
             .any(|op| matches!(op, Instruction::MakeList(_) | Instruction::Index))
     };
-    let list_program = uses_list(&program.code)
-        || program.functions.iter().any(|f| uses_list(&f.code));
+    let list_program =
+        uses_list(&program.code) || program.functions.iter().any(|f| uses_list(&f.code));
     let version = if list_program {
         LIST_WIRE_VERSION
     } else if float_program {
