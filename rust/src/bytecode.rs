@@ -33,6 +33,8 @@ pub enum Instruction {
     Neg,
     Not,
     TextLen,
+    MakeList(usize),
+    Index,
     Eq,
     Ne,
     Lt,
@@ -263,6 +265,17 @@ impl Compiler {
                     .map_err(|_| diagnostic(4003, "Integer literal outside signed i128 range"))?;
                 self.emit(Instruction::Push(value))
             }
+            IrExpr::List(items) => {
+                for item in items {
+                    self.expression(item, depth + 1)?;
+                }
+                self.emit(Instruction::MakeList(items.len()))
+            }
+            IrExpr::Index { target, index } => {
+                self.expression(target, depth + 1)?;
+                self.expression(index, depth + 1)?;
+                self.emit(Instruction::Index)
+            }
             IrExpr::Boolean(value) => self.emit(Instruction::PushBool(*value)),
             IrExpr::String(text) => {
                 let decoded = crate::evaluator::literal_text(text)?;
@@ -277,7 +290,7 @@ impl Compiler {
                 if args.len() != 1 {
                     return Err(diagnostic(
                         4007,
-                        format!("len expects one string argument, got {}", args.len()),
+                        format!("len expects one argument, got {}", args.len()),
                     ));
                 }
                 self.expression(&args[0], depth + 1)?;
@@ -718,6 +731,9 @@ fn verify_unit(
     }
     for (pc, instruction) in code.iter().enumerate() {
         match instruction {
+            Instruction::MakeList(count) if *count > MAX_STACK => {
+                return Err(unsupported("List operand count exceeds bytecode stack limit"));
+            }
             Instruction::PushFloat(bits) if !f64::from_bits(*bits).is_finite() => {
                 return Err(unsupported("Non-finite bytecode floating-point constant"));
             }
@@ -826,6 +842,7 @@ fn verify_unit(
             | Instruction::FloorDiv
             | Instruction::Div
             | Instruction::Mod
+            | Instruction::Index
             | Instruction::Eq
             | Instruction::Ne
             | Instruction::Lt
@@ -837,6 +854,13 @@ fn verify_unit(
                     .checked_sub(1)
                     .filter(|depth| *depth > 0)
                     .ok_or_else(|| unsupported("Binary bytecode stack underflow"))?;
+            }
+            Instruction::MakeList(count) => {
+                state.depth = state
+                    .depth
+                    .checked_sub(*count)
+                    .ok_or_else(|| unsupported("List construction stack underflow"))?
+                    + 1;
             }
             Instruction::Neg | Instruction::Not | Instruction::TextLen => {
                 if state.depth == 0 {
@@ -957,11 +981,55 @@ fn verify_unit(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
+    List(std::rc::Rc<ListValue>),
     Int(i128),
     Float(u64),
     Bool(bool),
     Text(String),
     Null,
+}
+
+// Cache expanded size and depth so shared nested lists cannot expand without
+// a bound when displayed or compared. Lists remain immutable runtime values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListValue {
+    items: Vec<Value>,
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+fn make_list(items: Vec<Value>) -> Result<Value, Diagnostic> {
+    let mut nodes = 1_usize;
+    let mut bytes = 2_usize;
+    let mut depth = 1_usize;
+    for item in &items {
+        let (n, b, d) = match item {
+            Value::List(list) => (list.nodes, list.bytes, list.depth),
+            Value::Text(text) => (1, text.len(), 0),
+            other => (1, other.display().len(), 0),
+        };
+        nodes = nodes.saturating_add(n);
+        bytes = bytes.saturating_add(b).saturating_add(2);
+        depth = depth.max(d + 1);
+    }
+    if nodes > MAX_INSTRUCTIONS || bytes > MAX_OUTPUT || depth > MAX_EXPR_DEPTH {
+        return Err(diagnostic(4005, "Bytecode list exceeds size or nesting budget"));
+    }
+    Ok(Value::List(std::rc::Rc::new(ListValue {
+        items,
+        nodes,
+        bytes,
+        depth,
+    })))
+}
+
+fn sequence_index(index: i128, len: usize) -> Result<usize, Diagnostic> {
+    let index = if index < 0 { index + len as i128 } else { index };
+    usize::try_from(index)
+        .ok()
+        .filter(|i| *i < len)
+        .ok_or_else(|| unsupported("Index outside sequence bounds"))
 }
 
 impl Value {
@@ -977,6 +1045,14 @@ impl Value {
 
     fn display(&self) -> String {
         match self {
+            Value::List(list) => format!(
+                "[{}]",
+                list.items
+                    .iter()
+                    .map(Value::display)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Value::Int(value) => value.to_string(),
             Value::Float(bits) => crate::evaluator::RuntimeValue::Float(*bits).display(),
             Value::Bool(value) => value.to_string(),
@@ -997,6 +1073,20 @@ fn numeric_value(value: &Value) -> Option<crate::evaluator::RuntimeValue> {
 
 fn numeric_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     crate::evaluator::numeric_cmp(&numeric_value(a)?, &numeric_value(b)?)
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    if let Some(order) = numeric_order(a, b) {
+        return order.is_eq();
+    }
+    match (a, b) {
+        (Value::List(a), Value::List(b)) => {
+            std::rc::Rc::ptr_eq(a, b)
+                || (a.items.len() == b.items.len()
+                    && a.items.iter().zip(&b.items).all(|(x, y)| values_equal(x, y)))
+        }
+        _ => a == b,
+    }
 }
 
 fn as_float(value: &Value) -> Option<f64> {
@@ -1170,11 +1260,34 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 };
                 stack.push(value);
             }
-            Instruction::TextLen => {
-                let Some(Value::Text(value)) = stack.pop() else {
-                    return Err(unsupported("Bytecode len requires a UTF-8 text argument"));
+            Instruction::MakeList(count) => {
+                let start = stack.len() - *count;
+                let items = stack.split_off(start);
+                stack.push(make_list(items)?);
+            }
+            Instruction::Index => {
+                let Some(Value::Int(index)) = stack.pop() else {
+                    return Err(unsupported("Index must be an integer"));
                 };
-                stack.push(Value::Int(value.chars().count() as i128));
+                let value = match stack.pop() {
+                    Some(Value::List(list)) => {
+                        list.items[sequence_index(index, list.items.len())?].clone()
+                    }
+                    Some(Value::Text(text)) => {
+                        let i = sequence_index(index, text.chars().count())?;
+                        Value::Text(text.chars().nth(i).expect("validated index").to_string())
+                    }
+                    _ => return Err(unsupported("Indexing requires a list or text")),
+                };
+                stack.push(value);
+            }
+            Instruction::TextLen => {
+                let len = match stack.pop() {
+                    Some(Value::Text(text)) => text.chars().count(),
+                    Some(Value::List(list)) => list.items.len(),
+                    _ => return Err(unsupported("Bytecode len requires a list or text")),
+                };
+                stack.push(Value::Int(len as i128));
             }
             Instruction::Not => {
                 let Some(Value::Bool(value)) = stack.pop() else {
@@ -1189,8 +1302,7 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
                 let left = stack
                     .pop()
                     .ok_or_else(|| unsupported("VM stack underflow"))?;
-                let equal = numeric_order(&left, &right)
-                    .map_or_else(|| left == right, |order| order.is_eq());
+                let equal = values_equal(&left, &right);
                 stack.push(Value::Bool(if matches!(instruction, Instruction::Eq) {
                     equal
                 } else {
@@ -1278,16 +1390,22 @@ pub fn execute(program: &Bytecode) -> Result<String, Diagnostic> {
             }
             Instruction::Print(count) => {
                 let start = stack.len() - *count;
-                let rendered = stack[start..]
-                    .iter()
-                    .map(Value::display)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    + "\n";
-                if output.len().saturating_add(rendered.len()) > MAX_OUTPUT {
+                for (i, value) in stack[start..].iter().enumerate() {
+                    let rendered = value.display();
+                    if output.len().saturating_add(rendered.len()).saturating_add(1)
+                        > MAX_OUTPUT
+                    {
+                        return Err(diagnostic(4005, "Bytecode output budget exceeded"));
+                    }
+                    if i != 0 {
+                        output.push(' ');
+                    }
+                    output.push_str(&rendered);
+                }
+                if output.len() >= MAX_OUTPUT {
                     return Err(diagnostic(4005, "Bytecode output budget exceeded"));
                 }
-                output.push_str(&rendered);
+                output.push('\n');
                 stack.truncate(start);
             }
             Instruction::Call { function, argc } => {
@@ -2074,5 +2192,51 @@ mod typed_float_tests {
     fn wrong_float_return_type_is_rejected() {
         let source = "fn f(x: float): float { return 1 }\nprint(f(2.0))";
         assert_eq!(execute_source(source, "ai").unwrap_err().code, 4004);
+    }
+}
+
+#[cfg(test)]
+mod list_value_tests {
+    use super::*;
+
+    #[test]
+    fn list_creation_indexing_len_and_wire_roundtrip() {
+        let source = "let xs = [1, [2.0, 3], \"ž\"]\nprint(xs, xs[1][-1], len(xs), \"žx\"[0])";
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "[1, [2.0, 3], ž] 3 3 ž\n");
+        let program = compile_source(source, "ai").unwrap();
+        assert_eq!(execute(&program).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        assert_eq!(u16::from_le_bytes([wire[8], wire[9]]), 6);
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn empty_lists_and_numeric_equality() {
+        let source = "print(len([]), [1, [2]] == [1.0, [2.0]], [1] != [2])";
+        assert_eq!(execute_source(source, "ai").unwrap(), "0 true true\n");
+    }
+
+    #[test]
+    fn invalid_indices_and_malformed_bytecode_are_rejected() {
+        for source in ["[][0]", "[1][-2]", "[1][0.5]"] {
+            assert_eq!(execute_source(source, "ai").unwrap_err().code, 4004);
+        }
+        for op in [Instruction::MakeList(1), Instruction::Index] {
+            let program = Bytecode {
+                version: BYTECODE_VERSION,
+                slots: 0,
+                functions: Vec::new(),
+                code: vec![op, Instruction::Halt],
+            };
+            assert!(verify(&program).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_list_expansion_remains_bounded() {
+        let source = "let x = [1]\nlet i = 0\nwhile i < 20 { x = [x, x] i = i + 1 }";
+        assert_eq!(execute_source(source, "ai").unwrap_err().code, 4005);
     }
 }
