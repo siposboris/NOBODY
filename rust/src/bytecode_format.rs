@@ -14,6 +14,9 @@ use crate::Diagnostic;
 const MAGIC: &[u8; 8] = b"NOBBC001";
 const WIRE_VERSION: u16 = 2;
 const TEXT_WIRE_VERSION: u16 = 3;
+const DIV_WIRE_VERSION: u16 = 4;
+const FLOAT_WIRE_VERSION: u16 = 5;
+const LIST_WIRE_VERSION: u16 = 6;
 const LEGACY_WIRE_VERSION: u16 = 1;
 const MAX_UNITS: usize = 1024;
 const MAX_OPCODES: usize = 10_000;
@@ -67,6 +70,10 @@ fn write_instruction(out: &mut Vec<u8>, op: &Instruction) -> Result<(), Diagnost
             out.push(0);
             out.extend_from_slice(&value.to_le_bytes());
         }
+        PushFloat(bits) => {
+            out.push(30);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
         PushBool(false) => out.extend_from_slice(&[1, 0]),
         PushBool(true) => out.extend_from_slice(&[1, 1]),
         PushNull => out.push(2),
@@ -90,9 +97,17 @@ fn write_instruction(out: &mut Vec<u8>, op: &Instruction) -> Result<(), Diagnost
         Add => out.push(6),
         Sub => out.push(7),
         Mul => out.push(8),
+        FloorDiv => out.push(28),
+        Mod => out.push(29),
+        Div => out.push(31),
         Neg => out.push(9),
         Not => out.push(10),
         TextLen => out.push(27),
+        MakeList(count) => {
+            out.push(32);
+            write_u32(out, *count)?;
+        }
+        Index => out.push(33),
         Eq => out.push(11),
         Ne => out.push(12),
         Lt => out.push(13),
@@ -154,6 +169,7 @@ fn write_type(out: &mut Vec<u8>, kind: Option<ValueType>) {
         Some(ValueType::Int) => 1,
         Some(ValueType::Bool) => 2,
         Some(ValueType::Str) => 3,
+        Some(ValueType::Float) => 4,
     });
 }
 
@@ -189,7 +205,33 @@ pub fn encode(program: &Bytecode) -> Result<Vec<u8>, Diagnostic> {
                 || function.return_type == Some(ValueType::Str)
                 || function.parameter_types.contains(&Some(ValueType::Str))
         });
-    let version = if text_program {
+    let uses_div = |code: &[Instruction]| {
+        code.iter()
+            .any(|op| matches!(op, Instruction::FloorDiv | Instruction::Mod))
+    };
+    let uses_float = |code: &[Instruction]| {
+        code.iter()
+            .any(|op| matches!(op, Instruction::PushFloat(_) | Instruction::Div))
+    };
+    let float_program = uses_float(&program.code)
+        || program.functions.iter().any(|f| {
+            uses_float(&f.code)
+                || f.return_type == Some(ValueType::Float)
+                || f.parameter_types.contains(&Some(ValueType::Float))
+        });
+    let uses_list = |code: &[Instruction]| {
+        code.iter()
+            .any(|op| matches!(op, Instruction::MakeList(_) | Instruction::Index))
+    };
+    let list_program =
+        uses_list(&program.code) || program.functions.iter().any(|f| uses_list(&f.code));
+    let version = if list_program {
+        LIST_WIRE_VERSION
+    } else if float_program {
+        FLOAT_WIRE_VERSION
+    } else if uses_div(&program.code) || program.functions.iter().any(|f| uses_div(&f.code)) {
+        DIV_WIRE_VERSION
+    } else if text_program {
         TEXT_WIRE_VERSION
     } else {
         WIRE_VERSION
@@ -257,7 +299,8 @@ impl<'a> Reader<'a> {
             0 => Ok(None),
             1 => Ok(Some(ValueType::Int)),
             2 => Ok(Some(ValueType::Bool)),
-            3 if self.version == TEXT_WIRE_VERSION => Ok(Some(ValueType::Str)),
+            3 if self.version >= TEXT_WIRE_VERSION => Ok(Some(ValueType::Str)),
+            4 if self.version >= FLOAT_WIRE_VERSION => Ok(Some(ValueType::Float)),
             _ => Err(invalid("Invalid bytecode v2 function type tag")),
         }
     }
@@ -321,8 +364,18 @@ impl<'a> Reader<'a> {
             }),
             24 => Ok(Return),
             25 => Ok(Halt),
-            27 if self.version == TEXT_WIRE_VERSION => Ok(TextLen),
-            26 if self.version == TEXT_WIRE_VERSION => {
+            27 if self.version >= TEXT_WIRE_VERSION => Ok(TextLen),
+            28 if self.version >= DIV_WIRE_VERSION => Ok(FloorDiv),
+            29 if self.version >= DIV_WIRE_VERSION => Ok(Mod),
+            30 if self.version >= FLOAT_WIRE_VERSION => {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(self.take(8)?);
+                Ok(PushFloat(u64::from_le_bytes(buf)))
+            }
+            31 if self.version >= FLOAT_WIRE_VERSION => Ok(Div),
+            32 if self.version >= LIST_WIRE_VERSION => Ok(MakeList(self.u32()?)),
+            33 if self.version >= LIST_WIRE_VERSION => Ok(Index),
+            26 if self.version >= TEXT_WIRE_VERSION => {
                 let size = self.u32()?;
                 if size > 1_048_576 {
                     return Err(too_large());
@@ -373,7 +426,15 @@ pub fn decode(bytes: &[u8]) -> Result<Bytecode, Diagnostic> {
         return Err(invalid("Unknown Nobody bytecode file magic"));
     }
     let version = reader.u16()?;
-    if version != WIRE_VERSION && version != LEGACY_WIRE_VERSION && version != TEXT_WIRE_VERSION {
+    if !matches!(
+        version,
+        LEGACY_WIRE_VERSION
+            | WIRE_VERSION
+            | TEXT_WIRE_VERSION
+            | DIV_WIRE_VERSION
+            | FLOAT_WIRE_VERSION
+            | LIST_WIRE_VERSION
+    ) {
         return Err(invalid("Unsupported Nobody bytecode file version"));
     }
     reader.version = version;
