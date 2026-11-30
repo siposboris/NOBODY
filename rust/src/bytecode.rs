@@ -387,6 +387,69 @@ impl Compiler {
         }
     }
 
+    fn sequence_for(
+        &mut self,
+        variable: &str,
+        iterable: &IrExpr,
+        body: &[IrStatement],
+    ) -> Result<(), Diagnostic> {
+        // Snapshot the immutable sequence once. Reassigning its source variable
+        // inside the body must not change the remaining iteration.
+        self.expression(iterable, 0)?;
+        let sequence = self.temp()?;
+        self.emit(Instruction::Define(sequence))?;
+        let length = self.temp()?;
+        self.emit(Instruction::Load(sequence))?;
+        self.emit(Instruction::TextLen)?;
+        self.emit(Instruction::Define(length))?;
+        let index = self.temp()?;
+        self.emit(Instruction::Push(0))?;
+        self.emit(Instruction::Define(index))?;
+
+        let iterator = self.temp()?;
+        self.scopes.push(BTreeMap::new());
+        self.scopes
+            .last_mut()
+            .expect("sequence scope exists")
+            .insert(variable.to_owned(), iterator);
+        let start = self.mark();
+        self.emit(Instruction::Load(index))?;
+        self.emit(Instruction::Load(length))?;
+        self.emit(Instruction::Lt)?;
+        let exit = self.mark();
+        self.emit(Instruction::JumpIfFalse(usize::MAX))?;
+        self.emit(Instruction::Load(sequence))?;
+        self.emit(Instruction::Load(index))?;
+        self.emit(Instruction::Index)?;
+        self.emit(Instruction::Define(iterator))?;
+
+        self.loops.push(LoopContext {
+            continue_target: usize::MAX,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        let result = self.block(body);
+        let control = self.loops.pop().expect("sequence loop context exists");
+        self.scopes.pop();
+        result?;
+
+        let advance = self.mark();
+        for jump in control.continues {
+            self.patch(jump, advance)?;
+        }
+        self.emit(Instruction::Load(index))?;
+        self.emit(Instruction::Push(1))?;
+        self.emit(Instruction::Add)?;
+        self.emit(Instruction::Store(index))?;
+        self.emit(Instruction::Jump(start))?;
+        let end = self.mark();
+        self.patch(exit, end)?;
+        for jump in control.breaks {
+            self.patch(jump, end)?;
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, statement: &IrStatement) -> Result<(), Diagnostic> {
         match statement {
             IrStatement::Let { name, type_name: None, expr } => {
@@ -466,12 +529,14 @@ impl Compiler {
                 iterable,
                 body,
             } => {
-                let IrExpr::Call { callee, args } = iterable else {
-                    return Err(unsupported("Bytecode for loops require range(...)"));
+                let args = match iterable {
+                    IrExpr::Call { callee, args }
+                        if matches!(callee.as_ref(), IrExpr::Name(Name::Builtin("range"))) =>
+                    {
+                        args
+                    }
+                    _ => return self.sequence_for(variable, iterable, body),
                 };
-                if !matches!(callee.as_ref(), IrExpr::Name(Name::Builtin("range"))) {
-                    return Err(unsupported("Bytecode for loops require unshadowed range(...)"));
-                }
                 if !(1..=3).contains(&args.len()) {
                     return Err(unsupported("range requires one, two or three integer arguments"));
                 }
@@ -2350,6 +2415,49 @@ mod list_arithmetic_tests {
         assert_eq!(
             execute_source("print([] * 1000000000)", "ai").unwrap(),
             "[]\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sequence_iteration_tests {
+    use super::*;
+
+    #[test]
+    fn list_and_unicode_text_loops_roundtrip() {
+        let source = "for x in [1, 2] { print(x) }\nfor c in \"Ž😀\" { print(c) }";
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "1\n2\nŽ\n😀\n");
+        let program = compile_source(source, "ai").unwrap();
+        assert_eq!(execute(&program).unwrap(), expected);
+        let wire = crate::bytecode_format::encode(&program).unwrap();
+        let decoded = crate::bytecode_format::decode(&wire).unwrap();
+        assert_eq!(execute(&decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn sequence_snapshot_break_continue_and_shadowing() {
+        let source = "let xs = [1, 2, 3, 4]\nlet x = 99\nfor x in xs {\nxs = []\nif x == 2 { continue }\nif x == 4 { break }\nprint(x)\n}\nprint(x, len(xs))";
+        let expected = crate::evaluate_source(source, "ai").unwrap();
+        assert_eq!(expected, "1\n3\n99 0\n");
+        assert_eq!(execute_source(source, "ai").unwrap(), expected);
+    }
+
+    #[test]
+    fn sequence_expression_is_evaluated_once() {
+        let source = "fn items() { print(9) return [1, 2] }\nfor x in items() { print(x) }";
+        assert_eq!(execute_source(source, "ai").unwrap(), "9\n1\n2\n");
+    }
+
+    #[test]
+    fn empty_sequences_and_invalid_iterables() {
+        let source = "for x in [] { print(x) }\nfor x in \"\" { print(x) }";
+        assert_eq!(execute_source(source, "ai").unwrap(), "");
+        assert_eq!(
+            execute_source("for x in 7 { print(x) }", "ai")
+                .unwrap_err()
+                .code,
+            4004
         );
     }
 }
